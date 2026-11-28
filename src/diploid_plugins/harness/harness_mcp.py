@@ -14,10 +14,12 @@ from urllib.parse import urlencode
 
 import httpx
 from diploid_agent.mcp_stdio import StdioMcpServer, _error_response, _tool_result
+from diploid_agent.runtime.continuation_probes import CONTINUATION_PROBE_NAMES
 
 SELF_WAKE_REASON = "self_wake"
 _MAX_REASON_CHARS = 160
 _MAX_MESSAGE_CHARS = 2000
+_RESTART_INPUT_KEYS = {"service", "reason", "intent", "no_continuation", "chat_id"}
 
 
 class HarnessMcpServer(StdioMcpServer):
@@ -336,8 +338,36 @@ class HarnessMcpServer(StdioMcpServer):
                                 "Why the restart is needed — recorded and shown to the operator."
                             ),
                         },
+                        "intent": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "probes": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "uniqueItems": True,
+                                    "items": {
+                                        "type": "string",
+                                        "enum": sorted(CONTINUATION_PROBE_NAMES),
+                                    },
+                                }
+                            },
+                            "required": ["probes"],
+                            "description": (
+                                "Structured restart-continuation intent. Provenance, nonce, "
+                                "and expiry are assigned by the harness and must not be supplied."
+                            ),
+                        },
+                        "no_continuation": {
+                            "type": "boolean",
+                            "description": (
+                                "Explicitly restart with no continuation. Mutually exclusive "
+                                "with intent."
+                            ),
+                        },
                     },
                     "required": ["reason"],
+                    "additionalProperties": False,
                 },
             },
         ]
@@ -474,7 +504,38 @@ class HarnessMcpServer(StdioMcpServer):
             return _error_response(req_id, result["error"])
         return _tool_result(req_id, json.dumps(result, ensure_ascii=False, default=str))
 
+    def _record_restart_refusal(self, detail: str, *, action: str = "schema_refused") -> None:
+        """Best-effort durable evidence for door-local restart refusals."""
+        self._request(
+            "POST",
+            "/plugin-incidents",
+            {
+                "plugin": "self_management",
+                "phase": "restart_continuation",
+                "error": detail,
+                "action": action,
+                "chat_id": self.chat_id,
+            },
+        )
+
     def _restart(self, arguments: dict[str, Any], req_id: Any) -> dict[str, Any]:
+        unknown = sorted(set(arguments) - _RESTART_INPUT_KEYS)
+        if unknown:
+            detail = "unknown harness_restart field(s): " + ", ".join(unknown)
+            self._record_restart_refusal(f"{detail} (door=agent)")
+            return _error_response(req_id, detail)
+
+        caller_chat_id = arguments.get("chat_id")
+        if caller_chat_id is not None and caller_chat_id != self.chat_id:
+            detail = (
+                "agent-door chat_id mismatch: "
+                f"caller={caller_chat_id!r} scoped={self.chat_id!r} (door=agent)"
+            )
+            self._record_restart_refusal(detail, action="forgery_refused")
+            return _error_response(
+                req_id, "Restart refused: chat_id does not match the scoped chat."
+            )
+
         reason = str(arguments.get("reason", "")).strip()
         if not reason:
             return _error_response(req_id, "Missing required 'reason' argument.")
@@ -508,6 +569,11 @@ class HarnessMcpServer(StdioMcpServer):
                             "command": "restart",
                             "reason": reason,
                             "chat_id": self.chat_id,
+                            "continuation": {
+                                key: arguments[key]
+                                for key in ("intent", "no_continuation")
+                                if key in arguments
+                            },
                             "token": os.environ.get("DIPLOID_CONTROL_TOKEN", ""),
                         }
                     ).encode("utf-8")

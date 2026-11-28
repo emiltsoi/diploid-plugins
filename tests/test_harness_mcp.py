@@ -187,6 +187,93 @@ def test_restart_posts_to_control_socket(tmp_path, monkeypatch) -> None:
     assert req["token"] == "tok-abc"
 
 
+def test_restart_schema_exposes_continuation_without_caller_chat_id() -> None:
+    server = HarnessMcpServer(chat_id="chat-1", harness_url="http://127.0.0.1:1")
+    tool = next(t for t in server._tools() if t["name"] == "harness_restart")
+    schema = tool["inputSchema"]
+    assert "chat_id" not in schema["properties"]
+    assert schema["additionalProperties"] is False
+    assert set(schema["properties"]["intent"]["properties"]) == {"probes"}
+    assert schema["properties"]["intent"]["additionalProperties"] is False
+    assert set(schema["properties"]["intent"]["properties"]["probes"]["items"]["enum"]) == {
+        "health_endpoint",
+        "service_active",
+        "mcp_tools_loaded",
+    }
+
+
+def test_restart_propagates_continuation_decision(tmp_path, monkeypatch) -> None:
+    captured = _ctl_socket(tmp_path, monkeypatch)
+    server = _server([])
+    resp = server._call_tool(
+        "harness_restart",
+        {
+            "service": "aurelia.service",
+            "reason": "she is wedged",
+            "intent": {"probes": ["service_active", "health_endpoint"]},
+        },
+        req_id=1,
+    )
+    assert _tool_text(resp)["status"] == "scheduled"
+    assert captured[0]["continuation"] == {
+        "intent": {"probes": ["service_active", "health_endpoint"]}
+    }
+
+
+def test_restart_propagates_explicit_no_continuation(tmp_path, monkeypatch) -> None:
+    captured = _ctl_socket(tmp_path, monkeypatch)
+    server = _server([])
+    resp = server._call_tool(
+        "harness_restart",
+        {"reason": "operator asked", "no_continuation": True},
+        req_id=1,
+    )
+    assert _tool_text(resp)["status"] == "scheduled"
+    assert captured[0]["continuation"] == {"no_continuation": True}
+
+
+def test_restart_chat_id_mismatch_refused_with_incident(tmp_path, monkeypatch) -> None:
+    captured = _ctl_socket(tmp_path, monkeypatch)
+    http_calls: list[dict[str, Any]] = []
+    server = _server(http_calls)
+    resp = server._call_tool(
+        "harness_restart",
+        {"reason": "route elsewhere", "chat_id": "other-chat"},
+        req_id=1,
+    )
+    assert "error" in resp
+    assert captured == []
+    assert http_calls[0]["path"] == "/plugin-incidents"
+    assert http_calls[0]["body"]["action"] == "forgery_refused"
+    assert "other-chat" in http_calls[0]["body"]["error"]
+
+
+def test_restart_exact_scoped_chat_id_is_transport_only(tmp_path, monkeypatch) -> None:
+    captured = _ctl_socket(tmp_path, monkeypatch)
+    server = _server([])
+    resp = server._call_tool(
+        "harness_restart",
+        {"reason": "reload", "chat_id": "chat-1"},
+        req_id=1,
+    )
+    assert _tool_text(resp)["status"] == "scheduled"
+    assert captured[0]["chat_id"] == "chat-1"
+
+
+def test_restart_rejects_unknown_fields_before_socket(tmp_path, monkeypatch) -> None:
+    captured = _ctl_socket(tmp_path, monkeypatch)
+    http_calls: list[dict[str, Any]] = []
+    server = _server(http_calls)
+    resp = server._call_tool(
+        "harness_restart",
+        {"reason": "reload", "witness": "operator-witness"},
+        req_id=1,
+    )
+    assert "error" in resp
+    assert captured == []
+    assert http_calls[0]["path"] == "/plugin-incidents"
+
+
 def test_restart_defaults_to_own_service(tmp_path, monkeypatch) -> None:
     captured = _ctl_socket(tmp_path, monkeypatch)
     server = _server([])
