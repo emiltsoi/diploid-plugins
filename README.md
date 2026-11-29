@@ -26,6 +26,11 @@ pip install diploid-agent[plugins]
 pip install diploid-agent diploid-plugins
 ```
 
+`diploid-plugins` 0.1.3 requires `diploid-agent>=0.6.16`. The `harness_restart`
+MCP tool exposes the restart-continuation schema (`intent.probes` or explicit
+`no_continuation`); older agent versions do not provide the runtime boundary
+that validates and executes that contract.
+
 ## Usage
 
 In `config/harness.yaml`:
