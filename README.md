@@ -1,8 +1,17 @@
 # diploid-plugins
 
-Built-in state plugins for [`diploid-agent`](https://github.com/emiltsoi/diploid-agent).
+## About
 
-These plugins implement the `diploid-agent` plugin contract (`StatePlugin` lifecycle hooks) and are loaded by the harness through the `harness.plugins` config.
+`diploid-plugins` is the companion state-plugin package for
+[`diploid-agent`](https://github.com/emiltsoi/diploid-agent). It provides the
+built-in plugins that let a harnessed agent keep continuity across sessions:
+body and felt state, wake/bridge handoffs, working and persistent memory,
+planner state, self-state, and related prompt-side runtime state.
+
+The package is infrastructure for operators already running `diploid-agent`;
+it is not a standalone agent, hosted service, or credential/authentication
+layer. Plugins implement the `diploid-agent` `StatePlugin` lifecycle contract
+and are loaded through the harness's `harness.plugins` configuration.
 
 ## Included plugins
 
