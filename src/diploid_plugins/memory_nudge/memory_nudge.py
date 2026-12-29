@@ -22,9 +22,11 @@ _RETRY_AFTER_SECONDS = 60.0
 _CHAT_MEMORY_FILENAME = "chat_MEMORY.md"
 _KINDS = ("chat", "persona")
 _LABELS = {"chat": "Chat", "persona": "Persona"}
+_NUDGE_PREFIX = "[harness nudge: memory over budget — "
 
+# The template body only; the kind-marked prefix is prepended in _arm so
+# template edits cannot break nudge-turn recognition (see _check_kind).
 _DEFAULT_PROMPT_TEMPLATE = (
-    "[harness nudge: memory over budget]\n\n"
     "{label} memory at {path} is {total} characters, over the {cap} budget — "
     "older content is being saved but not loaded into context.\n\n"
     "Please read the file and prune it now: compress or drop stale sections, "
@@ -40,8 +42,13 @@ def _join_notices(*parts: str | None) -> str | None:
     return joined or None
 
 
+def _nudge_marker(kind: str) -> str:
+    """Stable kind-marked prefix that identifies a turn as an executing nudge."""
+    return f"{_NUDGE_PREFIX}{kind}]"
+
+
 class MemoryNudgePlugin(StatePlugin):
-    """Enqueue a silent self-prune wake when a memory file exceeds its cap."""
+    """Enqueue silent self-prune wakes while a memory file exceeds its cap."""
 
     def __init__(
         self,
@@ -61,6 +68,14 @@ class MemoryNudgePlugin(StatePlugin):
         self._escalate_to_operator = bool(cfg.get("escalate_to_operator", True))
         self._escalation_cooldown_seconds = float(cfg.get("escalation_cooldown_seconds", 86400.0))
         self._prompt_template = str(cfg.get("prompt_template", _DEFAULT_PROMPT_TEMPLATE))
+        if self._enabled and self._runtime is not None:
+            timer = getattr(self._runtime.config.harness, "timer", None)
+            if timer is not None and not getattr(timer, "enabled", True):
+                logger.warning(
+                    "memory_nudge enabled for %s but harness.timer.enabled is "
+                    "false; queued nudges will never fire",
+                    self.chat_id,
+                )
 
     def _load_state(self) -> dict[str, Any]:
         path = self.state_path()
@@ -97,13 +112,14 @@ class MemoryNudgePlugin(StatePlugin):
         persona = self._runtime.config.persona
         return Path(persona.profile_root) / persona.memory_filename
 
-    def _pending_nudge(self, kind: str) -> bool:
+    def _pending_nudges(self, kind: str) -> list[WakeEvent]:
         if not self._runtime:
-            return False
-        for event in self._runtime.wake_queue.pending(chat_id=self.chat_id):
-            if event.reason == _REASON and event.payload.get("kind") == kind:
-                return True
-        return False
+            return []
+        return [
+            event
+            for event in self._runtime.wake_queue.pending(chat_id=self.chat_id)
+            if event.reason == _REASON and event.payload.get("kind") == kind
+        ]
 
     def after_turn(self, turn: TurnInfo) -> None:
         if not self._enabled or self._runtime is None:
@@ -124,6 +140,7 @@ class MemoryNudgePlugin(StatePlugin):
         total = len(path.read_text(encoding="utf-8")) if path.exists() else 0
         st = self._kind_state(kind)
         now = time.time()
+        is_nudge_turn = turn.user_message.startswith(_nudge_marker(kind))
 
         if total <= cap:
             # Back under budget: reset the attempt/escalation latch.
@@ -136,7 +153,10 @@ class MemoryNudgePlugin(StatePlugin):
             st["last_seen_total"] = total
             self._save_state()
 
-        if self._pending_nudge(kind):
+        # Dedup: on a nudge turn the executing row is still leased in the
+        # queue (lifecycle completes it only after wake() returns), so
+        # tolerate exactly that one row; any other pending row still blocks.
+        if len(self._pending_nudges(kind)) > (1 if is_nudge_turn else 0):
             return
 
         attempts = int(st.get("attempts", 0))
@@ -144,11 +164,17 @@ class MemoryNudgePlugin(StatePlugin):
             self._escalate(kind, path, total, cap, attempts, turn, st, now)
             return
 
+        if is_nudge_turn:
+            # Chain the next attempt; the cooldown spaces retries, so the arm
+            # is scheduled FOR now + cooldown rather than refused.
+            self._arm(kind, path, total, cap, st, now, delay=self._cooldown_seconds)
+            return
+
         last_nudge_at = float(st.get("last_nudge_at", 0.0))
         if now - last_nudge_at < self._cooldown_seconds:
             return
 
-        self._arm(kind, path, total, cap, st, now)
+        self._arm(kind, path, total, cap, st, now, delay=0.0)
 
     def _arm(
         self,
@@ -158,17 +184,18 @@ class MemoryNudgePlugin(StatePlugin):
         cap: int,
         st: dict[str, Any],
         now: float,
+        delay: float,
     ) -> None:
         label = _LABELS.get(kind, kind.title())
-        text = self._prompt_template.format(path=path, total=total, cap=cap, kind=kind, label=label)
+        body = self._prompt_template.format(path=path, total=total, cap=cap, kind=kind, label=label)
         event = WakeEvent(
             id="",
             chat_id=self.chat_id,
             reason=_REASON,
             priority=1,
-            scheduled_at=now,
+            scheduled_at=now + delay,
             payload={
-                "user_message": text,
+                "user_message": f"{_nudge_marker(kind)}\n\n{body}",
                 "kind": kind,
                 "retry_after": _RETRY_AFTER_SECONDS,
                 "notify": True,
@@ -183,9 +210,10 @@ class MemoryNudgePlugin(StatePlugin):
         st["last_seen_total"] = total
         self._save_state()
         logger.info(
-            "memory_nudge armed for %s kind=%s (%d/%d over %d/%d chars)",
+            "memory_nudge armed for %s kind=%s in %.0fs (%d/%d over %d/%d chars)",
             self.chat_id,
             kind,
+            delay,
             st["attempts"],
             self._max_attempts,
             total,
@@ -212,7 +240,7 @@ class MemoryNudgePlugin(StatePlugin):
         turn.notice = _join_notices(
             turn.notice,
             f"{label} memory still over budget after {attempts} self-prune nudges "
-            f"({total}/{cap}); the seat did not bring it under. "
+            f"({total}/{cap} characters); the seat did not bring it under. "
             f"Manual prune needed — {path}.",
         )
         st["escalated"] = True
@@ -225,7 +253,7 @@ class MemoryNudgePlugin(StatePlugin):
     ) -> MemoryTransitionContext:
         if not self._enabled or not self._kind_enabled(kind):
             return context
-        armed = self._pending_nudge(kind)
+        armed = bool(self._pending_nudges(kind))
         armable = (
             context.total > context.cap
             and int(self._kind_state(kind).get("attempts", 0)) < self._max_attempts
@@ -235,8 +263,8 @@ class MemoryNudgePlugin(StatePlugin):
         context.suppress_default = True
         label = _LABELS.get(kind, kind.title())
         context.notice = (
-            f"{label} memory is over budget ({context.total}/{context.cap}); "
-            "a self-prune nudge is armed."
+            f"{label} memory is over budget ({context.total}/{context.cap} "
+            "characters); a self-prune nudge will fire at turn end."
         )
         return context
 
@@ -248,4 +276,9 @@ class MemoryNudgePlugin(StatePlugin):
     def on_persona_memory_transition(
         self, context: MemoryTransitionContext
     ) -> MemoryTransitionContext:
+        # Dormant in current core: _check_persona_memory_transition has no
+        # call sites in diploid-agent, so this hook never fires today. It is
+        # implemented anyway and activates if core wires the call site;
+        # persona nudges do not depend on it (the level check reads the
+        # persona file directly).
         return self._on_transition(context, "persona")

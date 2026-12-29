@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 
@@ -173,6 +174,7 @@ def test_after_turn_enqueues_once_and_dedupes(tmp_path: Path) -> None:
     assert event.payload["retry_after"] == 60.0
     assert event.payload["notify"] is True
     text = event.payload["user_message"]
+    assert text.startswith("[harness nudge: memory over budget — chat]")
     assert str(_chat_memory_path(tmp_path)) in text
     assert str(CHAT_CAP + 10) in text
     assert str(CHAT_CAP) in text
@@ -219,6 +221,100 @@ def test_cooldown_blocks_rearm_then_rearms(tmp_path: Path) -> None:
     plugin.after_turn(_turn())
     assert len(runtime.wake_queue.events) == 1
     assert plugin._state["chat"]["attempts"] == 2
+
+
+def test_nudge_turn_chains_next_attempt_while_executor_still_leased(
+    tmp_path: Path,
+) -> None:
+    """Production ordering: the executing row is still pending (leased) during
+    the nudge turn's own after_turn; the next attempt chains at now+cooldown."""
+    runtime = FakeRuntime(_make_config(tmp_path))
+    plugin = _make_plugin(tmp_path, runtime, {"cooldown_seconds": 600.0})
+    _write_chat_memory(tmp_path, CHAT_CAP + 10)
+
+    plugin.after_turn(_turn())
+    assert len(runtime.wake_queue.events) == 1
+    executor = runtime.wake_queue.events[0]
+    executor.leased_until = time.time() + 300.0
+
+    nudge_turn = _turn()
+    nudge_turn.user_message = executor.payload["user_message"]
+    before = time.time()
+    plugin.after_turn(nudge_turn)
+
+    assert len(runtime.wake_queue.events) == 2
+    chained = runtime.wake_queue.events[1]
+    assert chained.payload["kind"] == "chat"
+    assert chained.scheduled_at >= before + 600.0 - 0.5
+    assert chained.scheduled_at <= time.time() + 600.0
+    assert plugin._state["chat"]["attempts"] == 2
+
+    # When wake() returns the executor completes; exactly one nudge remains.
+    runtime.wake_queue.complete(executor.id)
+    assert runtime.wake_queue.events == [chained]
+
+
+def test_nudge_turn_extra_pending_row_still_blocks(tmp_path: Path) -> None:
+    """Only the executing row is exempt; a second pending row blocks arming."""
+    runtime = FakeRuntime(_make_config(tmp_path))
+    plugin = _make_plugin(tmp_path, runtime, {"cooldown_seconds": 600.0})
+    _write_chat_memory(tmp_path, CHAT_CAP + 10)
+
+    plugin.after_turn(_turn())
+    executor = runtime.wake_queue.events[0]
+    executor.leased_until = time.time() + 300.0
+    plugin._arm(
+        "chat",
+        _chat_memory_path(tmp_path),
+        CHAT_CAP + 10,
+        CHAT_CAP,
+        plugin._kind_state("chat"),
+        time.time(),
+        delay=600.0,
+    )
+    assert len(runtime.wake_queue.events) == 2
+
+    nudge_turn = _turn()
+    nudge_turn.user_message = executor.payload["user_message"]
+    plugin.after_turn(nudge_turn)
+
+    assert len(runtime.wake_queue.events) == 2
+
+
+def test_nudge_turn_exhaustion_escalates_on_nudge_turn(tmp_path: Path) -> None:
+    runtime = FakeRuntime(_make_config(tmp_path))
+    plugin = _make_plugin(tmp_path, runtime, {"max_attempts": 1})
+    _write_chat_memory(tmp_path, CHAT_CAP + 10)
+
+    plugin.after_turn(_turn())
+    executor = runtime.wake_queue.events[0]
+    executor.leased_until = time.time() + 300.0
+
+    nudge_turn = _turn()
+    nudge_turn.user_message = executor.payload["user_message"]
+    plugin.after_turn(nudge_turn)
+
+    assert nudge_turn.notice is not None
+    assert "still over budget after 1 self-prune nudges" in nudge_turn.notice
+    assert len(runtime.wake_queue.events) == 1
+    assert plugin._state["chat"]["escalated"] is True
+
+
+def test_nudge_turn_under_cap_resets(tmp_path: Path) -> None:
+    runtime = FakeRuntime(_make_config(tmp_path))
+    plugin = _make_plugin(tmp_path, runtime)
+    _write_chat_memory(tmp_path, CHAT_CAP + 10)
+    plugin.after_turn(_turn())
+    executor = runtime.wake_queue.events[0]
+
+    # The seat pruned the file during its nudge turn.
+    _write_chat_memory(tmp_path, CHAT_CAP - 10)
+    nudge_turn = _turn()
+    nudge_turn.user_message = executor.payload["user_message"]
+    plugin.after_turn(nudge_turn)
+
+    assert "chat" not in plugin._state
+    assert len(runtime.wake_queue.events) == 1
 
 
 def test_attempt_exhaustion_escalates_once(tmp_path: Path) -> None:
@@ -281,6 +377,7 @@ def test_persona_kind_nudge(tmp_path: Path) -> None:
     assert len(runtime.wake_queue.events) == 1
     event = runtime.wake_queue.events[0]
     assert event.payload["kind"] == "persona"
+    assert event.payload["user_message"].startswith("[harness nudge: memory over budget — persona]")
     assert str(_persona_memory_path(tmp_path)) in event.payload["user_message"]
     assert "Persona memory" in event.payload["user_message"]
 
@@ -352,7 +449,7 @@ def test_consult_hook_suppresses_default_when_armable(tmp_path: Path) -> None:
 
     assert result is ctx
     assert ctx.suppress_default is True
-    assert "a self-prune nudge is armed" in ctx.notice
+    assert "a self-prune nudge will fire at turn end" in ctx.notice
     assert f"{CHAT_CAP + 10}/{CHAT_CAP}" in ctx.notice
 
 
@@ -398,6 +495,17 @@ def test_consult_hook_when_nudge_pending(tmp_path: Path) -> None:
 
     assert ctx.suppress_default is True
     assert "Persona memory is over budget" in ctx.notice
+
+
+def test_warns_when_timer_disabled(tmp_path: Path, caplog) -> None:
+    config = _make_config(tmp_path)
+    config.harness.timer.enabled = False
+    runtime = FakeRuntime(config)
+
+    with caplog.at_level(logging.WARNING):
+        _make_plugin(tmp_path, runtime)
+
+    assert "harness.timer.enabled" in caplog.text
 
 
 def test_after_turn_never_raises(tmp_path: Path) -> None:
