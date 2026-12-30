@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,10 @@ from diploid_agent.runtime.plugin_runtime import PluginRuntime
 
 from diploid_plugins.body.config import BodyConfig
 from diploid_plugins.body.manager import BodyEvent, BodyManager
+
+logger = logging.getLogger(__name__)
+
+_SPEC_MODES = ("every-turn", "first-prompt", "never")
 
 
 class BodyPlugin(StatePlugin):
@@ -31,6 +36,16 @@ class BodyPlugin(StatePlugin):
         super().__init__(config, chat_id, sessions_root, runtime=runtime)
         self._decay_rate = float(config.config.get("decay_rate_per_minute", 0.05))
         self._max_intensity = float(config.config.get("max_intensity", 1.0))
+        self._spec_mode = str(config.config.get("body_spec_mode", "every-turn"))
+        if self._spec_mode not in _SPEC_MODES:
+            logger.warning(
+                "Unknown body_spec_mode %r; falling back to 'every-turn'",
+                self._spec_mode,
+            )
+            self._spec_mode = "every-turn"
+        # first-prompt emits the spec once per plugin lifetime — a restart
+        # builds a new instance, so the flag resets each wake as intended.
+        self._spec_emitted = False
         felt_keys = (
             "felt_turn_retention",
             "felt_wake_fade",
@@ -117,7 +132,11 @@ class BodyPlugin(StatePlugin):
         # Attention is the budget consumer: a body attending elsewhere earns a
         # slim block and skips the canonical map entirely.
         slim = self._body.attention_value() == "background"
-        body_map = None if slim else self._body_map_text()
+        include_spec = self._spec_mode == "every-turn" or (
+            self._spec_mode == "first-prompt" and not self._spec_emitted
+        )
+        self._spec_emitted = True
+        body_map = self._body_map_text() if (include_spec and not slim) else None
         state = self._body.state_for_prompt(slim=slim)
         text = f"{body_map}\n\n{state}" if body_map else state
         if not text:

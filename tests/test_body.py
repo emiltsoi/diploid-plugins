@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from diploid_agent.config import PluginConfig
@@ -16,7 +18,7 @@ from diploid_plugins.body.config import BodyConfig
 from diploid_plugins.body.manager import BodyManager
 
 
-def _make_config() -> PluginConfig:
+def _make_config(extra_config: dict | None = None) -> PluginConfig:
     return PluginConfig(
         name="body",
         enabled=True,
@@ -24,7 +26,31 @@ def _make_config() -> PluginConfig:
         prompt_slot="body",
         prompt_order=60,
         max_prompt_chars=1024,
-        config={"decay_rate_per_minute": 0.05, "max_intensity": 1.0},
+        config={
+            "decay_rate_per_minute": 0.05,
+            "max_intensity": 1.0,
+            **(extra_config or {}),
+        },
+    )
+
+
+def _spec_runtime(persona_root: Path) -> SimpleNamespace:
+    """Minimal runtime exposing config.persona.profile_root for the body map."""
+    return SimpleNamespace(
+        config=SimpleNamespace(persona=SimpleNamespace(profile_root=persona_root))
+    )
+
+
+def _plugin_with_spec(tmp_path: Path, mode: str | None = None) -> BodyPlugin:
+    persona_root = tmp_path / "persona"
+    (persona_root / "references").mkdir(parents=True, exist_ok=True)
+    (persona_root / "references" / "body.md").write_text("Canonical body spec.")
+    extra = {"body_spec_mode": mode} if mode is not None else None
+    return BodyPlugin(
+        _make_config(extra),
+        "chat-1",
+        tmp_path,
+        runtime=_spec_runtime(persona_root),
     )
 
 
@@ -100,6 +126,69 @@ def test_body_plugin_prompt_block(tmp_path: Path) -> None:
     plugin = BodyPlugin(_make_config(), "chat-1", tmp_path)
     block = plugin.prompt_block()
     assert block is not None
+    assert "Current body state" in block
+
+
+def test_body_spec_mode_default_is_every_turn(tmp_path: Path) -> None:
+    plugin = _plugin_with_spec(tmp_path)
+    assert plugin._spec_mode == "every-turn"
+
+    first = plugin.prompt_block()
+    second = plugin.prompt_block()
+    assert "Canonical body spec." in first
+    assert "Canonical body spec." in second
+    # Spec precedes state, exactly as before.
+    assert first.index("Canonical body spec.") < first.index("Current body state")
+
+
+def test_body_spec_mode_default_byte_identical(tmp_path: Path) -> None:
+    plugin = _plugin_with_spec(tmp_path)
+    expected = "Canonical body spec.\n\n" + plugin._body.state_for_prompt()
+    assert plugin.prompt_block() == expected
+
+
+def test_body_spec_mode_first_prompt(tmp_path: Path) -> None:
+    plugin = _plugin_with_spec(tmp_path, mode="first-prompt")
+    first = plugin.prompt_block()
+    second = plugin.prompt_block()
+    assert "Canonical body spec." in first
+    assert "Canonical body spec." not in second
+    assert "Current body state" in second
+
+    # A new instance is a new wake — the spec is emitted once again.
+    resumed = _plugin_with_spec(tmp_path, mode="first-prompt")
+    assert "Canonical body spec." in resumed.prompt_block()
+
+
+def test_body_spec_mode_never(tmp_path: Path) -> None:
+    plugin = _plugin_with_spec(tmp_path, mode="never")
+    block = plugin.prompt_block()
+    assert block is not None
+    assert "Canonical body spec." not in block
+    assert "Current body state" in block
+
+
+def test_body_spec_mode_unknown_warns_and_defaults(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        plugin = _plugin_with_spec(tmp_path, mode="bogus")
+    assert plugin._spec_mode == "every-turn"
+    assert "body_spec_mode" in caplog.text
+    assert "Canonical body spec." in plugin.prompt_block()
+
+
+def test_body_spec_mode_missing_spec_file(tmp_path: Path) -> None:
+    # No references/body.md on disk — state only, in any mode.
+    plugin = BodyPlugin(
+        _make_config({"body_spec_mode": "first-prompt"}),
+        "chat-1",
+        tmp_path,
+        runtime=_spec_runtime(tmp_path / "persona"),
+    )
+    block = plugin.prompt_block()
+    assert block is not None
+    assert "Canonical body spec." not in block
     assert "Current body state" in block
 
 

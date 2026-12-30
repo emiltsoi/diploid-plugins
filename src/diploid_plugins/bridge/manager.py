@@ -254,14 +254,33 @@ class BridgeManager:
         where = where_match.group(1).strip() if where_match else ""
         body = body_match.group(1).strip() if body_match else ""
 
-        if not personal:
+        pointer = False
+        if self.config.self_state_pointer:
+            # self_state is injected separately — point at it instead of
+            # repeating Personal, and drop the Next-self trailer line.
+            where = "\n".join(
+                line
+                for line in where.splitlines()
+                if not re.match(r"^-\s*Next self:", line, re.IGNORECASE)
+            ).strip()
+            # The pointer stands in for a real Personal section and is never
+            # emitted alone — without other sections it would dangle.
+            pointer = bool(personal) and bool(where or body)
+        elif not personal:
             return None
 
-        parts = ["## Bridge surface", personal]
+        parts = ["## Bridge surface"]
+        if pointer:
+            parts.append("self_state carried below (State I am resuming from)")
+        elif personal:
+            parts.append(personal)
         if where:
             parts.append(where)
         if body:
             parts.append(body)
+
+        if len(parts) == 1:
+            return None
 
         block = "\n\n".join(parts)
         if max_chars is not None and len(block) > max_chars:
