@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.5 — 2026-12-30
+
+- **harness**: new `skills_index` MCP tool — returns the full untruncated
+  skills catalog (name, enabled state, description, triggers) via
+  `GET /skills/index/{chat_id}`; the read-more surface for the bounded
+  compact skills index in diploid-agent 0.6.23.
+
 ## 0.1.4 — 2026-12-30
 
 - **bridge**: new `self_state_pointer` config option (default off). When
