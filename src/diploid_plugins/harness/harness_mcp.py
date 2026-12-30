@@ -311,6 +311,20 @@ class HarnessMcpServer(StdioMcpServer):
                 },
             },
             {
+                "name": "skills_index",
+                "description": (
+                    "Return the full untruncated skills catalog for this chat — "
+                    "every skill's name, full description, triggers, and enabled "
+                    "state. Use this when the compact '## Available skills' index "
+                    "shows '… +N more' or when you need more than a one-line "
+                    "description."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                },
+            },
+            {
                 "name": "harness_restart",
                 "description": (
                     "Schedule a graceful restart of a harness service unit — "
@@ -652,6 +666,15 @@ class HarnessMcpServer(StdioMcpServer):
                     default=str,
                 ),
             )
+
+        if name == "skills_index":
+            result = self._request("GET", f"/skills/index/{self.chat_id}")
+            if result.get("error"):
+                return _error_response(req_id, result["error"])
+            reply = result.get("reply")
+            if not isinstance(reply, str) or not reply:
+                reply = json.dumps(result, ensure_ascii=False, default=str)
+            return _tool_result(req_id, reply)
 
         if name == "harness_restart":
             return self._restart(arguments, req_id)
