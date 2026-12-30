@@ -409,7 +409,18 @@ class SelfStatePlugin(StatePlugin):
             base = "\n\n".join(base_parts)
             note_budget = max_chars - len(base) - (2 if note else 0)
             if note and note_budget > 0:
-                block = "\n\n".join(base_parts + [note[:note_budget]])
+                # Tail-cut at a line boundary with a marker — a mid-word slice
+                # reads as corruption and hides that the file holds more.
+                marker = "- …(truncated)"
+                keep_budget = note_budget - len(marker) - 1
+                if keep_budget > 0:
+                    kept = note[:keep_budget].rstrip()
+                    boundary = kept.rfind("\n")
+                    if boundary > 0:
+                        kept = kept[:boundary]
+                    block = "\n\n".join(base_parts + [kept + "\n" + marker])
+                else:
+                    block = base[:max_chars]
             else:
                 block = base[:max_chars]
         return block

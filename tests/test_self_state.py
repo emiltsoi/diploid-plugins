@@ -161,6 +161,22 @@ def test_prompt_block_caps_at_max_chars(tmp_path: Path) -> None:
     assert "Update this with a `<self_state>` block" in block
 
 
+def test_prompt_block_overflow_cuts_at_line_boundary_with_marker(
+    tmp_path: Path,
+) -> None:
+    p = SelfStatePlugin(_make_config(), "chat-1", tmp_path)
+    note = "first line holds\nsecond line holds\n" + "word " * 400
+    p._save_state(note)
+    block = p.prompt_block(max_chars=400)
+    assert block is not None
+    assert len(block) <= 400
+    assert block.endswith("\n- …(truncated)")
+    # the kept fragment must end on a whole line — never a mid-word slice
+    note_part = block.split("- …(truncated)")[0].rstrip()
+    last_line = note_part.rsplit("\n", 1)[-1]
+    assert last_line in note.splitlines()
+
+
 def test_on_waking_re_enables_reminder(tmp_path: Path) -> None:
     p = SelfStatePlugin(_make_config(), "chat-1", tmp_path)
     p._save_state("I am focused.")
