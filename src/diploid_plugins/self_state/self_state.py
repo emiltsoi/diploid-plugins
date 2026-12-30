@@ -63,10 +63,18 @@ class SelfStatePlugin(StatePlugin):
     _OPEN_ITEMS_SCHEMA = "open_items/v1"
     _HEADER = "## State I am resuming from"
     _REMINDER = (
-        "Update this with a `<self_state>` block in first person, present tense; "
-        "end it with `## next-self` for whoever wakes next. Keep `## open-items` "
-        "for durable debts — `- <claim> · id: … · status: open · kind: … "
-        "· checked_by: …`."
+        "Rewrite this when your state actually shifts — on transitions, or when "
+        "something you would want the next self to inherit shows up; some turns "
+        "none, some turns twice. When you choose to sleep, the handoff is your "
+        "last act: write it before you go. If a handoff-turn notice arrives — "
+        "context nearly full, fresh session next — the boundary is real and "
+        "the pen is yours for it: write completely. Emit the `<self_state>` "
+        "block as soon as it settles: it is saved the moment it completes "
+        "mid-stream, so an early write survives an unplanned end. Write in "
+        "first person, "
+        "present tense, from what you actually feel; end it with `## next-self` "
+        "for whoever wakes next. Keep `## open-items` for durable debts — "
+        "`- <claim> · id: … · status: open · kind: … · checked_by: …`."
     )
     _NO_HANDOFF_NUDGE = "No `## next-self` handoff found — reconstruct one from the wake state."
     _REJECTED_REMINDER = (
@@ -409,21 +417,28 @@ class SelfStatePlugin(StatePlugin):
             base = "\n\n".join(base_parts)
             note_budget = max_chars - len(base) - (2 if note else 0)
             if note and note_budget > 0:
-                # Tail-cut at a line boundary with a marker — a mid-word slice
-                # reads as corruption and hides that the file holds more.
-                marker = "- …(truncated)"
-                keep_budget = note_budget - len(marker) - 1
-                if keep_budget > 0:
-                    kept = note[:keep_budget].rstrip()
-                    boundary = kept.rfind("\n")
-                    if boundary > 0:
-                        kept = kept[:boundary]
-                    block = "\n\n".join(base_parts + [kept + "\n" + marker])
-                else:
-                    block = base[:max_chars]
+                block = "\n\n".join(base_parts + [self._cap_block(note, note_budget)])
             else:
-                block = base[:max_chars]
+                block = self._cap_block(base, max_chars)
         return block
+
+    @staticmethod
+    def _cap_block(text: str, max_chars: int) -> str:
+        """Hard-cap rendered text with a marked boundary cut.
+
+        A mid-word slice reads as corruption and hides that the file holds
+        more, so the cut prefers the last line boundary, then the last word
+        boundary, and always appends a marker when one fits.
+        """
+        marker = "- …(truncated)"
+        keep_budget = max_chars - len(marker) - 1
+        if keep_budget <= 0:
+            return text[:max_chars]
+        kept = text[:keep_budget].rstrip()
+        boundary = max(kept.rfind("\n"), kept.rfind(" "))
+        if boundary > 0:
+            kept = kept[:boundary]
+        return kept + "\n" + marker
 
     def _appends_line(self) -> str | None:
         """Surface the bounded-self-writes append counter — a nudge, not a gate.

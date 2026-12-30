@@ -126,7 +126,7 @@ def test_prompt_block_on_wake_shows_reminder_for_empty_state(tmp_path: Path) -> 
     block = p.prompt_block()
     assert block is not None
     assert "## State I am resuming from" in block
-    assert "Update this with a `<self_state>` block" in block
+    assert "Rewrite this when your state actually shifts" in block
 
 
 def test_prompt_block_on_wake_includes_note_and_reminder(tmp_path: Path) -> None:
@@ -136,7 +136,7 @@ def test_prompt_block_on_wake_includes_note_and_reminder(tmp_path: Path) -> None
     assert block is not None
     assert "## State I am resuming from" in block
     assert "I was explaining restarts." in block
-    assert "Update this with a `<self_state>` block" in block
+    assert "Rewrite this when your state actually shifts" in block
 
 
 def test_prompt_block_follow_up_includes_note_without_reminder(tmp_path: Path) -> None:
@@ -147,7 +147,7 @@ def test_prompt_block_follow_up_includes_note_without_reminder(tmp_path: Path) -
     follow_up = p.prompt_block()
     assert follow_up is not None
     assert "I was explaining restarts." in follow_up
-    assert "Update this with a `<self_state>` block" not in follow_up
+    assert "Rewrite this when your state actually shifts" not in follow_up
 
 
 def test_prompt_block_caps_at_max_chars(tmp_path: Path) -> None:
@@ -158,7 +158,7 @@ def test_prompt_block_caps_at_max_chars(tmp_path: Path) -> None:
     assert block is not None
     assert len(block) <= 300
     assert "## State I am resuming from" in block
-    assert "Update this with a `<self_state>` block" in block
+    assert "Rewrite this when your state actually shifts" in block
 
 
 def test_prompt_block_overflow_cuts_at_line_boundary_with_marker(
@@ -167,14 +167,26 @@ def test_prompt_block_overflow_cuts_at_line_boundary_with_marker(
     p = SelfStatePlugin(_make_config(), "chat-1", tmp_path)
     note = "first line holds\nsecond line holds\n" + "word " * 400
     p._save_state(note)
-    block = p.prompt_block(max_chars=400)
+    block = p.prompt_block(max_chars=900)
     assert block is not None
-    assert len(block) <= 400
+    assert len(block) <= 900
     assert block.endswith("\n- …(truncated)")
-    # the kept fragment must end on a whole line — never a mid-word slice
+    # the kept fragment must end on a line or word boundary — never mid-word
     note_part = block.split("- …(truncated)")[0].rstrip()
     last_line = note_part.rsplit("\n", 1)[-1]
-    assert last_line in note.splitlines()
+    assert any(last_line == line or line.startswith(last_line + " ") for line in note.splitlines())
+
+
+def test_prompt_block_tiny_cap_marks_reminder_slice(tmp_path: Path) -> None:
+    p2 = SelfStatePlugin(_make_config(), "chat-1", tmp_path)
+    p2._save_state("I am focused.")
+    p2.on_waking(_wake_context())
+    block = p2.prompt_block(max_chars=400)
+    assert block is not None
+    assert len(block) <= 400
+    # a cap tighter than header+reminder must still boundary-cut and mark
+    assert block.endswith("\n- …(truncated)")
+    assert "…(truncated)" not in block[: len(block) - len("\n- …(truncated)")]
 
 
 def test_on_waking_re_enables_reminder(tmp_path: Path) -> None:
@@ -183,13 +195,13 @@ def test_on_waking_re_enables_reminder(tmp_path: Path) -> None:
     # First prompt consumes the wake reminder.
     p.prompt_block()
     follow_up = p.prompt_block()
-    assert "Update this with a `<self_state>` block" not in follow_up
+    assert "Rewrite this when your state actually shifts" not in follow_up
 
     p.on_waking(_wake_context())
     reawakened = p.prompt_block()
     assert reawakened is not None
     assert "I am focused." in reawakened
-    assert "Update this with a `<self_state>` block" in reawakened
+    assert "Rewrite this when your state actually shifts" in reawakened
 
 
 def test_prompt_block_changed_detects_state_change(tmp_path: Path) -> None:
