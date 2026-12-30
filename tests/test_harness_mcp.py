@@ -453,3 +453,33 @@ def test_plan_task_done_requires_task_id() -> None:
     resp = server._call_tool("plan_task_done", {"plan_id": "p1"}, req_id=1)
     assert "error" in resp
     assert not captured
+
+
+def test_skills_index_listed() -> None:
+    server = HarnessMcpServer(chat_id="chat-1", harness_url="http://127.0.0.1:1")
+    names = {t["name"] for t in server._tools()}
+    assert "skills_index" in names
+
+
+def test_skills_index_returns_catalog_reply() -> None:
+    catalog = (
+        "## Skill catalog\n"
+        "- /review (enabled) — Review staged changes\n"
+        "- /body (disabled) — Body state\n"
+    )
+    server, captured = _server_with({"reply": catalog})
+    resp = server._call_tool("skills_index", {}, req_id=1)
+    text = resp["result"]["content"][0]["text"]
+    assert text == catalog
+    assert captured[0] == {
+        "method": "GET",
+        "path": "/skills/index/chat-1",
+        "body": None,
+    }
+
+
+def test_skills_index_propagates_errors() -> None:
+    server, captured = _server_with({"error": "HTTP 403: denied"})
+    resp = server._call_tool("skills_index", {}, req_id=1)
+    assert resp["error"]["message"] == "HTTP 403: denied"
+    assert captured[0]["path"] == "/skills/index/chat-1"
