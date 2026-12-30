@@ -17,3 +17,6 @@ class BridgeConfig:
     promoted_file: str = "chat_PROMOTED.md"
     surface_stale_hours: float = 24.0
     max_surface_chars: int = 512
+    # When true, prompt_block replaces the Personal section with a pointer to
+    # the separately injected self_state (dedup); the surface file is untouched.
+    self_state_pointer: bool = False
